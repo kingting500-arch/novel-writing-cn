@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+
+# Secrets & local env
+.env
+.env.*
+*.key
+*.pem
+*secret*
+
+# Local copyrighted corpora, drafts, evals & detection PDFs
+corpus_txt/
+downloads/
+drafts/
+evals/
+*.epub
+*.mobi
+*.azw3
+*.pdf
+*.zip
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
