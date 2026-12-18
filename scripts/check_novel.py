@@ -1,20 +1,22 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""小说稿检查 v2.1.0：
+"""小说稿检查 v2.4.0：
   - 继承 v1.2 15 项跨书不变量（男频 11 本 9359 章 + 女频 8 本 + 57 本经典网文扩展校验）
   - 新增四题材档位：male / female / suspense / history
   - 新增 2026 现代中文 AI 强指纹扫描（不是…而是… / 结论冒号 / 衔接过度顺滑 / 相邻段高重合复述）
   - 新增反「反 AI 味电报腔」护栏（连续极短碎句 / 碎片对举）
-  - v2.1.0 新增（基于 2026-12-10 朱雀分段实测反演）：
-    * AI 优等生精描过饱和警报（高 MATTR + 低二字组复现 + 低虚词）
-    * 连续纯静场超长预警（连续无对白 >380 字，实测 599 字静场吃 0.9997）
-    * 句长 CV 过均匀预警（<0.62）与三步视线扫描/电影感抒情收尾预警
-  - 新增语域坐标诊断（--register）与原创度/防洗稿硬边界校验（--ref，红线 ≤10 字）
+  - v2.1–v2.3：去精描过饱和警报、280 字纯静场孤岛、反套壳逻辑穿帮拦截、多参考书原创度校验
+  - v2.4.0 新增（基于改写模式 17 轮真机朱雀实证）：
+    * 修复单章「单句段占比」下限误杀（36.36% → 28.0%，兼容高信息密度刑侦/现实真书单章）
+    * 新增 --anchor（精确连续锚点 4-gram + 600 字滚动窗断崖洞检测，防全书随机碰撞假象）
+    * 新增 --ai-src（改写模式原 AI 稿句骨残留全篇 + 600 字滚动窗检测，红线全篇 ≤7.5% / 单窗 ≤12%）
+    * 轨道 B（--track rhythm）下将极端无对话静默长段（≥320 字）升级为硬红线，杜绝长独白倒退
 
 用法：
     python check_novel.py 稿件.txt
     python check_novel.py 稿件.txt --genre suspense --register
-    python check_novel.py 稿件.txt --genre female --ref 热身范本.txt
+    python check_novel.py 稿件.txt --genre female --track free --ref 热身范本.txt
+    python check_novel.py 稿件.txt --genre suspense --track rhythm --anchor 连续锚点.txt --ref 参考书.txt --ai-src 原AI稿.txt
     python check_novel.py 稿件.txt --json
 
 退出码：0 = 通过（硬性红线全清且结构不变量合格）；1 = 存在硬性红线或出界。
@@ -97,8 +99,8 @@ CHAPTER = {
     "段落转移熵": (2.69, 4.74),
     "感官通道数": (3.0, 6.0),
     "句首多样性": (46.63, 92.31),
-    "虚词密度": (69.06, 135.75),
-    "单句段占比": (36.36, 100.0),
+    "虚词密度": (69.06, 145.00),
+    "单句段占比": (28.00, 100.0),
     "二字组前50覆盖": (10.38, 23.89),
     "数字密度": (13.44, 48.05),
     "字种比": (13.28, 32.60),
@@ -572,7 +574,47 @@ def scan(body: str, patterns):
     return hits
 
 
-def report(path: Path, genre="male", quiet=False, as_json=False, show_reg=False, ref_paths=None, track="free") -> int:
+def rolling_gram4(body: str, ref_path: Path, win_size: int = 600, step: int = 300) -> dict:
+    """v2.4.0: Compute full + 600-char rolling-window 4-gram overlap against an exact anchor or AI source."""
+    a = re.sub(r"\s+", "", body)
+    b = re.sub(r"\s+", "", strip_markup(read_text(ref_path)))
+    if not a or not b:
+        return {"ref_name": ref_path.name, "full": 0.0, "min": 0.0, "med": 0.0, "max": 0.0, "windows": []}
+    gb = {b[i:i + 4] for i in range(len(b) - 3)}
+    ga_full = {a[i:i + 4] for i in range(len(a) - 3)}
+    full_ov = round(len(ga_full & gb) / len(ga_full) * 100, 2) if ga_full else 0.0
+    wins = []
+    if len(a) <= win_size:
+        wins.append(round(full_ov, 1))
+    else:
+        for pos in range(0, max(1, len(a) - (win_size - 200)), step):
+            seg = a[pos:pos + win_size]
+            if len(seg) < 120:
+                continue
+            gs = {seg[i:i + 4] for i in range(len(seg) - 3)}
+            wins.append(round(len(gs & gb) / len(gs) * 100, 1) if gs else 0.0)
+    if not wins:
+        wins = [round(full_ov, 1)]
+    s_wins = sorted(wins)
+    return {
+        "ref_name": ref_path.name,
+        "full": full_ov,
+        "min": min(wins),
+        "med": s_wins[len(s_wins) // 2],
+        "max": max(wins),
+        "windows": wins,
+    }
+
+
+def dialogue_para_ratio(paras: list) -> float:
+    if not paras:
+        return 0.0
+    cnt = sum(1 for p in paras if ("“" in p or "「" in p or '"' in p))
+    return round(cnt * 100.0 / len(paras), 1)
+
+
+def report(path: Path, genre="male", quiet=False, as_json=False, show_reg=False,
+           ref_paths=None, track="free", anchor_path=None, ai_src_path=None) -> int:
     body = strip_markup(read_text(path))
     if not re.sub(r"\s+", "", body):
         print("空文件或只有标题，没有正文。")
@@ -632,6 +674,7 @@ def report(path: Path, genre="male", quiet=False, as_json=False, show_reg=False,
     stac_hits = staccato_runs(body)
     adj_hits = adjacent_redundancy(d["paras_list"])
     silent_len, silent_s, silent_e = max_silent_stretch(d["paras_list"])
+    dial_para_pct = dialogue_para_ratio(d["paras_list"])
     headless_hits = check_headless_opening(d["paras_list"])
     self_int_hits, solo_talk_hits = check_dialogue_logic(d["paras_list"])
     room_conflicts = check_room_consistency(d["paras_list"])
@@ -641,13 +684,20 @@ def report(path: Path, genre="male", quiet=False, as_json=False, show_reg=False,
             res = check_originality(body, rp)
             res["ref_name"] = rp.name
             orig_list.append(res)
+    anchor_diag = None
+    if anchor_path:
+        anchor_diag = rolling_gram4(body, anchor_path)
+        anchor_orig = check_originality(body, anchor_path)
+        anchor_diag["max_match"] = anchor_orig["max_match"]
+        anchor_diag["sample"] = anchor_orig["sample"]
+    ai_src_diag = rolling_gram4(body, ai_src_path) if ai_src_path else None
 
     # v2.2.0 L4 朱雀反演预警：优等生精描/同义词硬洗过饱和 / 纯静场孤岛 / 句长过均匀
     overpolish_flags = []
     if n >= 1500:
         if m["MATTR"] >= 78.5 and m["虚词密度"] < 95.0 and genre in ("male", "female", "suspense"):
             overpolish_flags.append(
-                f"同义词拔高/书面紧缩高危区（MATTR {m['MATTR']:.1f} ≥ 78.5 且 虚词 {m['虚词密度']:.1f}/千 < 95：实测 易反杀至朱雀 0.94–0.99）"
+                f"同义词拔高/书面紧缩高危区（MATTR {m['MATTR']:.1f} ≥ 78.5 且 虚词 {m['虚词密度']:.1f}/千 < 95：实测 ch01_D/E2 易反杀至朱雀 0.94–0.99）"
             )
         elif m["MATTR"] >= 77.0 and m["二字组前50覆盖"] < 10.5:
             overpolish_flags.append(f"AI优等生精描过饱和（MATTR {m['MATTR']:.1f} 偏高 + 二字组覆盖 {m['二字组前50覆盖']:.2f}% 偏低：不敢重复日常词）")
@@ -701,15 +751,21 @@ def report(path: Path, genre="male", quiet=False, as_json=False, show_reg=False,
 
     orig_limit = 10 if track == "free" else 18
     orig_fail = any(o["max_match"] > orig_limit for o in orig_list)
+    if anchor_diag and anchor_diag["max_match"] > orig_limit:
+        orig_fail = True
+    silent_hard_fail = (track == "rhythm" and n >= 1500 and silent_len >= 320)
+    ai_src_hard_fail = bool(ai_src_diag and (ai_src_diag["full"] > 7.5 or ai_src_diag["max"] > 12.0))
+    anchor_cliff_warn = bool(anchor_diag and (anchor_diag["full"] < 18.0 or anchor_diag["min"] < 10.0))
     logic_hard_fail = bool(headless_hits) or bool(self_int_hits)
-    hard_fail = bool(t1) or orig_fail or logic_hard_fail
+    hard_fail = bool(t1) or orig_fail or logic_hard_fail or silent_hard_fail or ai_src_hard_fail
     ok_all = (passed == len(rows)) and not hard_fail
 
     if as_json:
         print(json.dumps({
-            "file": str(path), "genre": genre, "track": track, "version": "2.3.0",
+            "file": str(path), "genre": genre, "track": track, "version": "2.4.0",
             "scale": {"字数": n, "段数": d["paras"], "句数": d["sents"],
-                      "段均": d["段均"], "句均": d["句均"], "句长CV": m["句长CV"]},
+                      "段均": d["段均"], "句均": d["句均"], "句长CV": m["句长CV"],
+                      "对话段占比": dial_para_pct, "最长静默段": silent_len},
             "register": reg,
             "passed": passed, "total": len(rows),
             "metrics": {r[0]: {"value": round(r[1], 3), "range": [round(r[3], 2), round(r[4], 2)], "ok": r[5]} for r in rows},
@@ -726,12 +782,21 @@ def report(path: Path, genre="male", quiet=False, as_json=False, show_reg=False,
             "adjacent_redundancy": adj_hits,
             "overpolish_flags": overpolish_flags,
             "originality": orig_list,
+            "anchor_rolling": anchor_diag,
+            "ai_src_residual": ai_src_diag,
+            "hard_flags": {
+                "t1": bool(t1),
+                "orig_fail": orig_fail,
+                "logic_hard_fail": logic_hard_fail,
+                "silent_hard_fail": silent_hard_fail,
+                "ai_src_hard_fail": ai_src_hard_fail,
+            },
             "heuristic_ai_risk": {"score": ai_risk_pts, "band": risk_band},
         }, ensure_ascii=False, indent=2))
         return 0 if ok_all else 1
 
-    print(f"《{path.name}》  {n} 字 / {d['paras']} 段 / {d['sents']} 句  [novel-writing-cn v2.3.0]")
-    print(f"段均 {d['段均']} 字 ｜ 句均 {d['句均']} 字 ｜ 句长CV {m['句长CV']} ｜ 档位 {genre}")
+    print(f"《{path.name}》  {n} 字 / {d['paras']} 段 / {d['sents']} 句  [novel-writing-cn v2.4.0]")
+    print(f"段均 {d['段均']} 字 ｜ 句均 {d['句均']} 字 ｜ 句长CV {m['句长CV']} ｜ 对话段 {dial_para_pct}% ｜ 最长静默 {silent_len} 字 ｜ 档位 {genre}")
     print(f"启发式 AI 味风险分：{ai_risk_pts}/100（{risk_band}）  *注：规则/结构诊断分，非商业黑盒检测器")
 
     if d["parts"]:
@@ -809,6 +874,23 @@ def report(path: Path, genre="male", quiet=False, as_json=False, show_reg=False,
         for lb, v, lim in t3:
             print(f"  ⚠️ {lb} {v}/千（上限 {lim}）")
 
+    if silent_hard_fail:
+        print(f"\n【v2.4 轨道 B 静默孤岛硬红线】✗ [硬红线] 连续无对白静默段达 {silent_len} 字（第{silent_s}–{silent_e}段，红线 <320 字；低对话独白锚点必致朱雀切段涨分）")
+
+    if anchor_diag:
+        st_match = f"✓ ≤{orig_limit}字" if anchor_diag["max_match"] <= orig_limit else f"✗ >{orig_limit}字"
+        st_cov = "⚠️ 存在脱锚/断崖洞（建议全篇 ≥18% 且 600字最低窗 ≥10%）" if anchor_cliff_warn else "✓ 连续贴合稳健"
+        print(f"\n【v2.4 精确锚点滚动窗校验 vs {anchor_diag['ref_name']}】")
+        print(f"  全篇真实 4-gram：{anchor_diag['full']}% ｜ 600字滚动窗 最低 {anchor_diag['min']}% / 中位 {anchor_diag['med']}% → {st_cov}")
+        print(f"  最长连续重合：{anchor_diag['max_match']} 字 → {st_match}" + (f"（「{anchor_diag['sample']}」）" if anchor_diag["max_match"] > 6 else ""))
+        print(f"  600字窗序列：{anchor_diag['windows']}")
+
+    if ai_src_diag:
+        st_ai = "✗ [硬红线] 原 AI 稿句骨残留超标（需全篇 ≤7.5% 且 600字最高窗 ≤12.0%）" if ai_src_hard_fail else "✓ 残留已清净"
+        print(f"\n【v2.4 改写模式·原 AI 稿残留校验 vs {ai_src_diag['ref_name']}】")
+        print(f"  全篇残留 4-gram：{ai_src_diag['full']}% ｜ 600字最高窗：{ai_src_diag['max']}% → {st_ai}")
+        print(f"  600字残留窗序列：{ai_src_diag['windows']}")
+
     for orig in orig_list:
         if orig["max_match"] <= orig_limit:
             status = f"✓ 安全（≤{orig_limit}字，track={track}）"
@@ -823,24 +905,27 @@ def report(path: Path, genre="male", quiet=False, as_json=False, show_reg=False,
         print("\n【T2 文体惯例（真书正常用法，严禁误删）】" + "、".join(f"{k}×{v}" for k, v in seen.most_common()))
 
     if ok_all:
-        print("\n结论：通过 ✓（全部硬红线已清零；按 v2.3 熔断规则请立即停手交稿，勿为软参考带小数点反复返工）")
+        print("\n结论：通过 ✓（全部硬红线已清零；按 v2.4 熔断规则请立即停手交稿，勿为软参考带小数点反复返工）")
     else:
         print("\n结论：未通过 ✗（仅修复上述 [硬红线] 与出界包络项，单块最多返工 2 轮，严禁死磕软指标小数点）")
     return 0 if ok_all else 1
 
 
 def main():
-    ap = argparse.ArgumentParser(description="中文小说去 AI 味与语域检查 v2.3.0")
+    ap = argparse.ArgumentParser(description="中文小说去 AI 味与语域检查 v2.4.0")
     ap.add_argument("file", type=Path, help="待检稿件路径")
     ap.add_argument("--genre", choices=("male", "female", "suspense", "history"), default="male")
     ap.add_argument("--track", choices=("free", "rhythm"), default="free",
                     help="free=轨道A纯原创(红线≤10字)；rhythm=轨道B跨题材虚词借骨(红线≤18字)")
     ap.add_argument("--register", action="store_true", help="打印 10 项语域坐标")
-    ap.add_argument("--ref", type=Path, nargs="+", default=None, help="与一本或多本参考书比对原创度")
+    ap.add_argument("--ref", type=Path, nargs="+", default=None, help="与一本或多本参考书比对全书原创度")
+    ap.add_argument("--anchor", type=Path, default=None, help="v2.4: 与本次实际借用的单整段精确锚点比对全篇+600字滚动窗")
+    ap.add_argument("--ai-src", type=Path, default=None, help="v2.4: 改写模式与原 AI 初稿比对全篇+600字句骨残留")
     ap.add_argument("--quiet", action="store_true")
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args()
-    sys.exit(report(args.file, args.genre, args.quiet, args.json, args.register, args.ref, args.track))
+    sys.exit(report(args.file, args.genre, args.quiet, args.json, args.register, args.ref,
+                    args.track, args.anchor, args.ai_src))
 
 
 if __name__ == "__main__":
