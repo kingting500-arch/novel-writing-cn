@@ -337,6 +337,113 @@ def max_silent_stretch(paras: list) -> tuple:
     return best_len, best_start, best_end
 
 
+def check_headless_opening(paras: list) -> list:
+    """v2.3.0: Detect headless backward references in the very first body paragraph (Mad-Libs anchor copy bug)."""
+    title_re = re.compile(r"^(?:《[^》]+》|第[零一二三四五六七八九十百千万0-9]+[章节回卷节]|卷[一二三四五六七八九十0-9]+|序言|楔子|尾声|番外|#)")
+    first_idx, first_p = 0, ""
+    for i, p in enumerate(paras, 1):
+        s = p.strip()
+        if not s or (len(s) <= 36 and title_re.match(s)):
+            continue
+        first_idx, first_p = i, s
+        break
+    if not first_p:
+        return []
+    head = first_p[:150]
+    hits = []
+    # 1. Referencing a prior speech before any dialogue quote has occurred (ignore scare quotes like “冷面”)
+    m_hear = re.search(r"(?:听完|听了)[^，。！？；：]{1,8}的话(?:后|之后)?|听完这(?:番|句)?话", head)
+    if m_hear:
+        before = head[:m_hear.start()]
+        if not re.search(r"[：:][“「\"]|^[“「\"]", before):
+            hits.append((first_idx, "首段无头回指（尚未有人发言即“听完某某的话”）", m_hear.group(0)))
+    # 2. Vague backward reference in opening sentence before any event is defined
+    first_sent = re.split(r"[。！？!?]", head)[0]
+    m_vague = re.search(r"(?:忌讳|怕|讨厌|遇到|见过)(?:这样|这种|那般)的(?:事|话)", first_sent)
+    if m_vague:
+        hits.append((first_idx, "首句悬空指代（开篇未交代事件即称“这样的事/话”）", m_vague.group(0)))
+    # 3. Mid-conversation opener
+    m_mid = re.match(r"^(?:既然如此|这么说来|于是乎|听了这话|听到这里|话音刚落|话音未落)", first_sent)
+    if m_mid:
+        hits.append((first_idx, "首句承接无头前文（疑误借锚点书中段）", m_mid.group(0)))
+    return hits
+
+
+def check_dialogue_logic(paras: list) -> tuple:
+    """v2.3.0: Detect same-speaker self-interruption (hard) and consecutive solo self-talk padding (warn)."""
+    non_names = {"我们", "你们", "他们", "她们", "大家", "大伙", "众人", "有人", "旁边", "前排", "后面", "外头", "门外", "屋里", "心里", "自己", "对方", "这人", "那人", "老板", "同事", "保安", "安保", "民警", "警察"}
+    spk_re = re.compile(r"(?:^|[”」])([\u4e00-\u9fff]{2,3})[^\n“”「」]{0,12}(?:说|道|问|喊|叫|骂|回道|开口|低声|小声|冷声|沉声|笑着|冷笑)[^\n“”「」]{0,6}[：:,，]?[“「]?")
+    int_re = re.compile(r"^([\u4e00-\u9fff]{2,3})[^\n“”「」]{0,6}(?:插话|打断|抢着说|接过话|截口)[^\n“”「」]{0,6}[：:][“「]")
+    self_int_hits = []
+    for i in range(len(paras) - 1):
+        m2 = int_re.match(paras[i + 1])
+        if not m2:
+            continue
+        nm = m2.group(1)
+        if nm in non_names:
+            continue
+        m1 = spk_re.search(paras[i])
+        if m1 and m1.group(1) == nm and ("“" in paras[i] or "「" in paras[i]):
+            self_int_hits.append((i + 1, i + 2, nm, paras[i + 1][:36]))
+
+    # Consecutive solo self-talk lines (padding empty-room slots with fake spoken quotes)
+    solo_re = re.compile(r"^(?:我|他|她)[^\n“”「」]{0,20}(?:低声|小声|轻声|自言自语|对着屏幕|看着大屏|看着手机|真想笑)[^\n“”「」]{0,18}[：:][“「]")
+    solo_hits = []
+    run_start, run_cnt, run_samples = 0, 0, []
+    for i, p in enumerate(paras, 1):
+        if solo_re.match(p):
+            if run_cnt == 0:
+                run_start = i
+            run_cnt += 1
+            run_samples.append(p[:26])
+        else:
+            if run_cnt >= 2:
+                solo_hits.append((run_start, i - 1, run_cnt, " / ".join(run_samples[:3])))
+            run_cnt, run_samples = 0, []
+    if run_cnt >= 2:
+        solo_hits.append((run_start, len(paras), run_cnt, " / ".join(run_samples[:3])))
+    return self_int_hits, solo_hits
+
+
+def check_room_consistency(paras: list) -> list:
+    """v2.3.0: Detect when the same character name is tightly bound to different 3-digit room numbers."""
+    # Find candidate character names (2-3 CJK chars followed by speech/action verbs >=3 times)
+    joined = "\n".join(paras)
+    cand = Counter(re.findall(r"([\u4e00-\u9fff]{2,3})(?:说|道|问|笑|喊|看|走|听|坐|站|拿|拍|冲|盯着|冷笑|小声|低声|皱眉|抬头|点头|摇头)", joined))
+    stop_n = {"我们", "你们", "他们", "她们", "大家", "大伙", "众人", "有人", "旁边", "前排", "外头", "门外", "里头", "屋里", "心里", "自己", "对方", "这人", "那人", "一个", "几个", "两个", "同事", "保安", "安保", "导游", "民警", "警察", "老板", "总监", "经理", "掌柜", "小姐", "先生", "师傅", "时候", "事情", "东西", "地方", "声音", "眼睛", "手机", "门锁", "走廊", "大堂", "房间", "抽屉", "台面", "小声", "低声", "大声", "轻声", "冷声", "沉声", "连忙", "赶紧", "急忙", "顺手", "一边", "刚才", "回头", "抬头", "转身", "低头", "笑了", "冷笑", "微笑", "说着", "问道", "答道", "说道", "突然", "忽然", "立刻", "马上", "随即", "直接", "赶紧", "默默", "悄悄", "慢慢", "缓缓", "淡淡", "轻轻", "狠狠", "死死", "紧盯", "一愣", "愣住", "笑了", "点头", "摇头", "皱眉", "叹气"}
+    names = [k for k, v in cand.items() if v >= 3 and k not in stop_n and not any(ch in "的一是不了在有人这中大为上个国我以要他时来用们生到作地于出就分对成会可主发年动同工也能下过子说产种面而方后多定行学法所民得经十三之进着等部度家电力里如水化高自二理起小物现实加量都两体制机当使点从业本去把性好应开它合还因由其些然前外天政四日那社义事平形相全表间样与关各重新线内数正心反你明看原又么利比或但质气第向道命此变条只没结解问意建月公无系军很情者最立代想已通并提直题党程展五果料象员革位入常文总次品式活设及管特件长求老头基资边流路级少图山统接知较将组见计别她手角期根论运农指几九区强放决西被干做必战先回则任取据处队南给色光门即保治北造百规热领七海口东导器压志世金增争济阶油思术极交受联什认六共权收证改清己美再采转更单风切打白教速花带安场身车例真务具万每目至达走积示议声报斗完类八离华名确才科张信马节话米整空元况今集温传土许步群广石记需段研界拉林律叫且究观越织装影算低持音众书布复容儿须际商非验连断深难近矿千周委素技备半办青省列习响约支般史感劳便团往酸历市克何除消构府称太准精值号率族维划选标写存候毛亲快效斯院查江型眼王按格养易置派层片始却专状育厂京识适属圆包火住调满县局照参红细引听该铁价严" for ch in k[:1]) or (v >= 5 and k not in stop_n)]
+    # Better: any 2-3 char token appearing >=4 times before speech/action verb and not in stop_n
+    names = [k for k, v in cand.items() if v >= 4 and k not in stop_n and not re.search(r"[的一是在不了有和人这中为上个我你他她它就也都还要把被让从向往到吗呢吧啊呀哦嗯]", k)]
+    room_re = re.compile(r"(?:住在?|是|隔壁|往|回|拍起?了?|停在|进|敲|推开|门外|号房|房)[^\n\d]{0,4}([1-9]\d{2})(?!\d)|(?<!\d)([1-9]\d{2})(?:房|号房|室|的门|门口)")
+    ignore_rooms = {"100", "110", "119", "120", "200", "300", "400", "500", "600", "700", "800", "900"}
+    bindings = {}
+    for idx, p in enumerate(paras, 1):
+        # Also peek next paragraph when a room door is knocked/opened and a character responds immediately
+        win = p + (" " + paras[idx] if idx < len(paras) and ("门锁" in paras[idx] or "开了门" in paras[idx] or "门外" in paras[idx]) else "")
+        for m in room_re.finditer(p):
+            rm = m.group(1) or m.group(2)
+            if rm in ignore_rooms:
+                continue
+            pre = p[max(0, m.start() - 4):m.start()]
+            if any(x in pre for x in ("你的", "我的", "他的", "她的")):
+                continue
+            for nm in names:
+                for nm_m in re.finditer(re.escape(nm), win):
+                    if abs(nm_m.start() - m.start()) <= 28:
+                        # Exclude clear villain/knocker moving between rooms ("拍起了305的门" when character is knocking)
+                        near = p[max(0, nm_m.start() - 2):min(len(p), m.end() + 4)]
+                        if re.search(rf"{re.escape(nm)}[^，。]{{0,10}}(?:拍起?了?|去|踹|走|看|盯)", near):
+                            continue
+                        bindings.setdefault(nm, {})
+                        bindings[nm].setdefault(rm, idx)
+    conflicts = []
+    for nm, rmap in bindings.items():
+        if len(rmap) >= 2:
+            detail = " 与 ".join(f"{r}（第{pno}段）" for r, pno in sorted(rmap.items(), key=lambda x: x[1]))
+            conflicts.append((nm, detail))
+    return conflicts
+
+
 def check_originality(body: str, ref_path: Path) -> dict:
     """Check longest contiguous CJK+punct overlap and 4-gram overlap against a warm-up reference."""
     a = re.sub(r"\s+", "", body)
@@ -525,6 +632,9 @@ def report(path: Path, genre="male", quiet=False, as_json=False, show_reg=False,
     stac_hits = staccato_runs(body)
     adj_hits = adjacent_redundancy(d["paras_list"])
     silent_len, silent_s, silent_e = max_silent_stretch(d["paras_list"])
+    headless_hits = check_headless_opening(d["paras_list"])
+    self_int_hits, solo_talk_hits = check_dialogue_logic(d["paras_list"])
+    room_conflicts = check_room_consistency(d["paras_list"])
     orig_list = []
     if ref_paths:
         for rp in ref_paths:
@@ -537,7 +647,7 @@ def report(path: Path, genre="male", quiet=False, as_json=False, show_reg=False,
     if n >= 1500:
         if m["MATTR"] >= 78.5 and m["虚词密度"] < 95.0 and genre in ("male", "female", "suspense"):
             overpolish_flags.append(
-                f"同义词拔高/书面紧缩高危区（MATTR {m['MATTR']:.1f} ≥ 78.5 且 虚词 {m['虚词密度']:.1f}/千 < 95：实测同义词拔高与书面紧缩极易反杀至商业检测 0.94–0.99）"
+                f"同义词拔高/书面紧缩高危区（MATTR {m['MATTR']:.1f} ≥ 78.5 且 虚词 {m['虚词密度']:.1f}/千 < 95：实测 易反杀至朱雀 0.94–0.99）"
             )
         elif m["MATTR"] >= 77.0 and m["二字组前50覆盖"] < 10.5:
             overpolish_flags.append(f"AI优等生精描过饱和（MATTR {m['MATTR']:.1f} 偏高 + 二字组覆盖 {m['二字组前50覆盖']:.2f}% 偏低：不敢重复日常词）")
@@ -568,6 +678,10 @@ def report(path: Path, genre="male", quiet=False, as_json=False, show_reg=False,
 
     ai_risk_pts = (
         len(t1) * 18
+        + len(headless_hits) * 20
+        + len(self_int_hits) * 15
+        + len(solo_talk_hits) * 8
+        + len(room_conflicts) * 10
         + len(modern_hits) * 10
         + len(t3) * 6
         + len(adj_hits) * 12
@@ -587,18 +701,25 @@ def report(path: Path, genre="male", quiet=False, as_json=False, show_reg=False,
 
     orig_limit = 10 if track == "free" else 18
     orig_fail = any(o["max_match"] > orig_limit for o in orig_list)
-    hard_fail = bool(t1) or orig_fail
+    logic_hard_fail = bool(headless_hits) or bool(self_int_hits)
+    hard_fail = bool(t1) or orig_fail or logic_hard_fail
     ok_all = (passed == len(rows)) and not hard_fail
 
     if as_json:
         print(json.dumps({
-            "file": str(path), "genre": genre, "track": track, "version": "2.2.0",
+            "file": str(path), "genre": genre, "track": track, "version": "2.3.0",
             "scale": {"字数": n, "段数": d["paras"], "句数": d["sents"],
                       "段均": d["段均"], "句均": d["句均"], "句长CV": m["句长CV"]},
             "register": reg,
             "passed": passed, "total": len(rows),
             "metrics": {r[0]: {"value": round(r[1], 3), "range": [round(r[3], 2), round(r[4], 2)], "ok": r[5]} for r in rows},
             "t1": t1, "t2_count": len(t2), "t3": t3,
+            "logic_guards": {
+                "headless_opening": headless_hits,
+                "self_interrupt": self_int_hits,
+                "solo_selftalk": solo_talk_hits,
+                "room_conflicts": room_conflicts,
+            },
             "modern_ai_tells": modern_hits,
             "anti_slop_register": antislop_hits,
             "staccato_runs": stac_hits,
@@ -609,7 +730,7 @@ def report(path: Path, genre="male", quiet=False, as_json=False, show_reg=False,
         }, ensure_ascii=False, indent=2))
         return 0 if ok_all else 1
 
-    print(f"《{path.name}》  {n} 字 / {d['paras']} 段 / {d['sents']} 句  [novel-writing-cn v2.2.0]")
+    print(f"《{path.name}》  {n} 字 / {d['paras']} 段 / {d['sents']} 句  [novel-writing-cn v2.3.0]")
     print(f"段均 {d['段均']} 字 ｜ 句均 {d['句均']} 字 ｜ 句长CV {m['句长CV']} ｜ 档位 {genre}")
     print(f"启发式 AI 味风险分：{ai_risk_pts}/100（{risk_band}）  *注：规则/结构诊断分，非商业黑盒检测器")
 
@@ -639,12 +760,25 @@ def report(path: Path, genre="male", quiet=False, as_json=False, show_reg=False,
         if not quiet or not ok:
             print(f"  {k:<14}{f'{v:.2f}{unit}':>10}  [{lo:g}–{hi:g}{unit}]  {flag}")
 
+    if headless_hits or self_int_hits or solo_talk_hits or room_conflicts:
+        print("\n【v2.3 反套壳逻辑穿帮拦截（硬红线/冷读必核）】")
+        for pno, lb, s in headless_hits:
+            print(f"  ✗ [硬红线] 第{pno}段 {lb}：「{s}」")
+        for p1, p2, nm, s in self_int_hits:
+            print(f"  ✗ [硬红线] 第{p1}→{p2}段 同角色「{nm}」连续自插话冲突：{s}…")
+        for p1, p2, cnt, s in solo_talk_hits:
+            print(f"  ⚠️ 第{p1}–{p2}段连续 {cnt} 段独处自言自语（疑为凑锚点对话槽位）：{s}…")
+        for nm, detail in room_conflicts:
+            print(f"  ⚠️ 实体房号疑冲突：角色「{nm}」附近分别关联 {detail}，请冷读核对")
+    else:
+        print("\n【v2.3 反套壳逻辑穿帮拦截】0 处 ✓")
+
     if t1:
         print(f"\n【T1 硬性 AI 指纹：{len(t1)} 处，必须清零】")
         for lb, s in t1:
             print(f"  ✗ {lb}：{s}")
     else:
-        print("\n【T1 硬性 AI 指纹】0 处 ✓")
+        print("【T1 硬性 AI 指纹】0 处 ✓")
 
     if modern_hits:
         print(f"\n【2026 现代中文 AI 强指纹：{len(modern_hits)} 处】")
@@ -688,12 +822,15 @@ def report(path: Path, genre="male", quiet=False, as_json=False, show_reg=False,
         seen = Counter(lb for lb, _ in t2)
         print("\n【T2 文体惯例（真书正常用法，严禁误删）】" + "、".join(f"{k}×{v}" for k, v in seen.most_common()))
 
-    print("\n结论：" + ("通过 ✓" if ok_all else "需按上述红线/出界项做块级手术"))
+    if ok_all:
+        print("\n结论：通过 ✓（全部硬红线已清零；按 v2.3 熔断规则请立即停手交稿，勿为软参考带小数点反复返工）")
+    else:
+        print("\n结论：未通过 ✗（仅修复上述 [硬红线] 与出界包络项，单块最多返工 2 轮，严禁死磕软指标小数点）")
     return 0 if ok_all else 1
 
 
 def main():
-    ap = argparse.ArgumentParser(description="中文小说去 AI 味与语域检查 v2.2.0")
+    ap = argparse.ArgumentParser(description="中文小说去 AI 味与语域检查 v2.3.0")
     ap.add_argument("file", type=Path, help="待检稿件路径")
     ap.add_argument("--genre", choices=("male", "female", "suspense", "history"), default="male")
     ap.add_argument("--track", choices=("free", "rhythm"), default="free",
