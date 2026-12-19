@@ -755,14 +755,20 @@ def report(path: Path, genre="male", quiet=False, as_json=False, show_reg=False,
         orig_fail = True
     silent_hard_fail = (track == "rhythm" and n >= 1500 and silent_len >= 320)
     ai_src_hard_fail = bool(ai_src_diag and (ai_src_diag["full"] > 7.5 or ai_src_diag["max"] > 12.0))
+    anchor_hard_fail = bool(anchor_diag and track == "rhythm" and (anchor_diag["full"] < 16.0 or anchor_diag["min"] < 8.5))
     anchor_cliff_warn = bool(anchor_diag and (anchor_diag["full"] < 18.0 or anchor_diag["min"] < 10.0))
+    rhythm_vocab_hard_fail = bool(track == "rhythm" and anchor_diag and (m["MATTR"] > 75.5 or m["虚词密度"] < 105.0))
     logic_hard_fail = bool(headless_hits) or bool(self_int_hits)
-    hard_fail = bool(t1) or orig_fail or logic_hard_fail or silent_hard_fail or ai_src_hard_fail
+    hard_fail = (
+        bool(t1) or orig_fail or logic_hard_fail
+        or silent_hard_fail or ai_src_hard_fail
+        or anchor_hard_fail or rhythm_vocab_hard_fail
+    )
     ok_all = (passed == len(rows)) and not hard_fail
 
     if as_json:
         print(json.dumps({
-            "file": str(path), "genre": genre, "track": track, "version": "2.4.0",
+            "file": str(path), "genre": genre, "track": track, "version": "2.4.1",
             "scale": {"字数": n, "段数": d["paras"], "句数": d["sents"],
                       "段均": d["段均"], "句均": d["句均"], "句长CV": m["句长CV"],
                       "对话段占比": dial_para_pct, "最长静默段": silent_len},
@@ -790,12 +796,14 @@ def report(path: Path, genre="male", quiet=False, as_json=False, show_reg=False,
                 "logic_hard_fail": logic_hard_fail,
                 "silent_hard_fail": silent_hard_fail,
                 "ai_src_hard_fail": ai_src_hard_fail,
+                "anchor_hard_fail": anchor_hard_fail,
+                "rhythm_vocab_hard_fail": rhythm_vocab_hard_fail,
             },
             "heuristic_ai_risk": {"score": ai_risk_pts, "band": risk_band},
         }, ensure_ascii=False, indent=2))
         return 0 if ok_all else 1
 
-    print(f"《{path.name}》  {n} 字 / {d['paras']} 段 / {d['sents']} 句  [novel-writing-cn v2.4.0]")
+    print(f"《{path.name}》  {n} 字 / {d['paras']} 段 / {d['sents']} 句  [novel-writing-cn v2.4.1]")
     print(f"段均 {d['段均']} 字 ｜ 句均 {d['句均']} 字 ｜ 句长CV {m['句长CV']} ｜ 对话段 {dial_para_pct}% ｜ 最长静默 {silent_len} 字 ｜ 档位 {genre}")
     print(f"启发式 AI 味风险分：{ai_risk_pts}/100（{risk_band}）  *注：规则/结构诊断分，非商业黑盒检测器")
 
@@ -879,11 +887,19 @@ def report(path: Path, genre="male", quiet=False, as_json=False, show_reg=False,
 
     if anchor_diag:
         st_match = f"✓ ≤{orig_limit}字" if anchor_diag["max_match"] <= orig_limit else f"✗ >{orig_limit}字"
-        st_cov = "⚠️ 存在脱锚/断崖洞（建议全篇 ≥18% 且 600字最低窗 ≥10%）" if anchor_cliff_warn else "✓ 连续贴合稳健"
-        print(f"\n【v2.4 精确锚点滚动窗校验 vs {anchor_diag['ref_name']}】")
+        if anchor_hard_fail:
+            st_cov = "✗ [硬红线] 严重脱锚/断崖洞（轨道 B 须全篇 ≥16% 且 600字最低窗 ≥8.5%，脱锚必被朱雀切黄！）"
+        elif anchor_cliff_warn:
+            st_cov = "⚠️ 接近边界（建议全篇 ≥18% 且 600字最低窗 ≥10%）"
+        else:
+            st_cov = "✓ 连续贴合稳健"
+        print(f"\n【v2.4.1 精确锚点滚动窗校验 vs {anchor_diag['ref_name']}】")
         print(f"  全篇真实 4-gram：{anchor_diag['full']}% ｜ 600字滚动窗 最低 {anchor_diag['min']}% / 中位 {anchor_diag['med']}% → {st_cov}")
         print(f"  最长连续重合：{anchor_diag['max_match']} 字 → {st_match}" + (f"（「{anchor_diag['sample']}」）" if anchor_diag["max_match"] > 6 else ""))
         print(f"  600字窗序列：{anchor_diag['windows']}")
+
+    if rhythm_vocab_hard_fail:
+        print(f"\n【v2.4.1 轨道 B 词汇紧缩硬红线】✗ [硬红线] MATTR={m['MATTR']:.2f}（红线 ≤75.5）或 虚词={m['虚词密度']:.1f}/千（红线 ≥105.0）：脱锚回落 AI 书面词密度必涨分")
 
     if ai_src_diag:
         st_ai = "✗ [硬红线] 原 AI 稿句骨残留超标（需全篇 ≤7.5% 且 600字最高窗 ≤12.0%）" if ai_src_hard_fail else "✓ 残留已清净"
